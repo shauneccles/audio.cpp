@@ -91,14 +91,21 @@ void dump_codes_if_requested(const engine::codecs::FishDacCodes & codes) {
 }
 
 #ifdef ENGINE_HAS_HIP_FISH_FAST_SAMPLER
-// The device-resident fast-AR path runs on HIP and CUDA. AUDIOCPP_FISH_FAST_PATH=0
-// keeps the host path (logits read back and sampled on the host) for A/B checks.
-bool device_fast_path_backend(core::BackendType type) {
+// The device-resident fast-AR path runs on HIP and CUDA. AUDIOCPP_FISH_FAST_PATH:
+//   0  the host path (logits read back and sampled on the host), for A/B checks;
+//   1  the resident path as HIP first had it (two host round trips per codebook);
+//   2  (default) also one round trip per codebook, no wait after the fast AR's
+//      first step, asynchronous slow-step uploads, and only the semantic logits
+//      read back from the slow step.
+int device_fast_path_level(core::BackendType type) {
     if (type != core::BackendType::Hip && type != core::BackendType::Cuda) {
-        return false;
+        return 0;
     }
     const char * value = std::getenv("AUDIOCPP_FISH_FAST_PATH");
-    return value == nullptr || std::string(value) != "0";
+    if (value == nullptr || *value == '\0') {
+        return 2;
+    }
+    return std::clamp(std::atoi(value), 0, 2);
 }
 #endif
 
@@ -959,7 +966,11 @@ public:
             timing_start = Clock::now();
             const auto input = build_slow_embedding_for_frame(assets.config, weights, frame);
             profile.slow_embedding_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
+#ifdef ENGINE_HAS_HIP_FISH_FAST_SAMPLER
+            auto step_out = step_graph_->run(input, profile, fast_graph_->fast_path_level() >= 2);
+#else
             auto step_out = step_graph_->run(input, profile);
+#endif
             // The last frame is discarded on a length-limited generation.
             // Only publish it once a subsequent decoding step has started.
             if (on_frame) on_frame(std::vector<int32_t>(frame.begin() + 1, frame.end()));
@@ -1260,7 +1271,13 @@ private:
             ggml_backend_tensor_set(mask_, mask_scratch_.data(), 0, mask_scratch_.size() * sizeof(ggml_fp16_t));
         }
 
-        SlowForwardOutput run(const std::vector<float> & embedding, FishARProfile & profile) {
+        // semantic_only: read back only the logits the sampler can pick (the semantic
+        // range and im_end; apply_semantic_bias masks every other entry to -inf), and
+        // queue the small uploads instead of waiting on each.
+        SlowForwardOutput run(const std::vector<float> & embedding, FishARProfile & profile, bool semantic_only = false) {
+            if (semantic_only) {
+                return run_semantic_only(embedding, profile);
+            }
             const auto & config = runtime_->assets().config.text;
             if (static_cast<int64_t>(embedding.size()) != config.dim) {
                 throw std::runtime_error("Fish Audio step embedding size mismatch");
@@ -1299,6 +1316,65 @@ private:
             out.hidden.resize(static_cast<size_t>(config.dim));
             timing_start = Clock::now();
             ggml_backend_tensor_get(logits_, out.logits.data(), 0, out.logits.size() * sizeof(float));
+            ggml_backend_tensor_get(hidden_, out.hidden.data(), 0, out.hidden.size() * sizeof(float));
+            profile.step_output_read_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
+            return out;
+        }
+
+        SlowForwardOutput run_semantic_only(const std::vector<float> & embedding, FishARProfile & profile) {
+            const auto & full = runtime_->assets().config;
+            const auto & config = full.text;
+            if (static_cast<int64_t>(embedding.size()) != config.dim) {
+                throw std::runtime_error("Fish Audio step embedding size mismatch");
+            }
+            if (cache_.valid_steps() >= cache_steps_) {
+                throw std::runtime_error("Fish Audio step cache exceeds capacity");
+            }
+            ggml_backend_t backend = runtime_->backend();
+            ++profile.step_runs;
+            auto timing_start = Clock::now();
+            // Pageable host-to-device async copies return once the source is staged.
+            const int32_t pos = static_cast<int32_t>(cache_.current_end());
+            ggml_backend_tensor_set_async(backend, position_, &pos, 0, sizeof(pos));
+            const int32_t cache_slot = static_cast<int32_t>(cache_.valid_steps());
+            ggml_backend_tensor_set_async(backend, cache_slot_, &cache_slot, 0, sizeof(cache_slot));
+            const auto visible = ggml_fp32_to_fp16(0.0F);
+            mask_scratch_[static_cast<size_t>(cache_.valid_steps())] = visible;
+            ggml_backend_tensor_set_async(
+                backend,
+                mask_,
+                &visible,
+                static_cast<size_t>(cache_.valid_steps()) * sizeof(ggml_fp16_t),
+                sizeof(ggml_fp16_t));
+            profile.step_mask_upload_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
+            timing_start = Clock::now();
+            ggml_backend_tensor_set_async(backend, input_, embedding.data(), 0, embedding.size() * sizeof(float));
+            profile.step_input_upload_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
+            timing_start = Clock::now();
+            const ggml_status status = core::compute_backend_graph(backend, graph_, nullptr, "fish_audio.ar.step");
+            profile.step_graph_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
+            if (status != GGML_STATUS_SUCCESS) {
+                throw std::runtime_error("Fish Audio AR step graph compute failed");
+            }
+            cache_.advance_after_direct_append(1);
+            SlowForwardOutput out;
+            out.logits.assign(static_cast<size_t>(config.vocab_size), -std::numeric_limits<float>::infinity());
+            out.hidden.resize(static_cast<size_t>(config.dim));
+            timing_start = Clock::now();
+            const int64_t begin = std::max<int64_t>(0, full.semantic_start_token_id);
+            const int64_t end = std::min<int64_t>(config.vocab_size - 1, full.semantic_end_token_id);
+            if (end >= begin) {
+                ggml_backend_tensor_get(
+                    logits_,
+                    out.logits.data() + begin,
+                    static_cast<size_t>(begin) * sizeof(float),
+                    static_cast<size_t>(end - begin + 1) * sizeof(float));
+            }
+            const int64_t im_end = full.im_end_token_id;
+            if (im_end >= 0 && im_end < config.vocab_size && (im_end < begin || im_end > end)) {
+                ggml_backend_tensor_get(
+                    logits_, out.logits.data() + im_end, static_cast<size_t>(im_end) * sizeof(float), sizeof(float));
+            }
             ggml_backend_tensor_get(hidden_, out.hidden.data(), 0, out.hidden.size() * sizeof(float));
             profile.step_output_read_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
             return out;
@@ -1423,7 +1499,8 @@ private:
             }
             mask_scratch_.assign(static_cast<size_t>(config.num_codebooks), ggml_fp32_to_fp16(-INFINITY));
 #ifdef ENGINE_HAS_HIP_FISH_FAST_SAMPLER
-            if (device_fast_path_backend(runtime_->backend_type())) {
+            fast_path_level_ = device_fast_path_level(runtime_->backend_type());
+            if (fast_path_level_ > 0) {
                 hip_sampler_ = detail::hip_fast_sampler_create(static_cast<int32_t>(config.vocab_size));
                 std::vector<float> embedding_table(static_cast<size_t>(config.vocab_size * config.dim));
                 for (int64_t row = 0; row < config.vocab_size; ++row) {
@@ -1483,6 +1560,23 @@ private:
                 ggml_backend_tensor_set(mask_, mask_scratch_.data(), 0, mask_scratch_.size() * sizeof(ggml_fp16_t));
             }
             profile.fast_mask_upload_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
+#ifdef ENGINE_HAS_HIP_FISH_FAST_SAMPLER
+            if (hip_sampler_ != nullptr && fast_path_level_ >= 2) {
+                // Nothing reads this step's output on the host: queue it, and let the
+                // first top-k step's wait cover it. A pageable host-to-device copy
+                // returns once the source is staged, so `input` may go out of scope.
+                timing_start = Clock::now();
+                ggml_backend_tensor_set_async(runtime_->backend(), input_, input.data(), 0, input.size() * sizeof(float));
+                profile.fast_input_upload_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
+                timing_start = Clock::now();
+                const ggml_status status = ggml_backend_graph_compute_async(runtime_->backend(), graph_);
+                profile.fast_graph_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
+                if (status != GGML_STATUS_SUCCESS) {
+                    throw std::runtime_error("Fish Audio fast AR graph compute failed");
+                }
+                return;
+            }
+#endif
             timing_start = Clock::now();
             ggml_backend_tensor_set(input_, input.data(), 0, input.size() * sizeof(float));
             profile.fast_input_upload_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
@@ -1539,6 +1633,7 @@ private:
 
 #ifdef ENGINE_HAS_HIP_FISH_FAST_SAMPLER
         bool has_device_sampler() const noexcept { return hip_sampler_ != nullptr; }
+        int fast_path_level() const noexcept { return hip_sampler_ != nullptr ? fast_path_level_ : 0; }
 
         detail::HipFastTopKResult run_topk_code(
             int32_t code,
@@ -1566,6 +1661,28 @@ private:
                 static_cast<float *>(input_->data),
                 ggml_backend_cuda_get_stream(runtime_->backend()));
             profile.fast_input_upload_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
+            if (fast_path_level_ >= 2) {
+                // Graph, top-k and the result copy queued on one stream; one wait.
+                timing_start = Clock::now();
+                void * stream = ggml_backend_cuda_get_stream(runtime_->backend());
+                const ggml_status status = ggml_backend_graph_compute_async(runtime_->backend(), graph_);
+                if (status != GGML_STATUS_SUCCESS) {
+                    throw std::runtime_error("Fish Audio fast AR graph compute failed");
+                }
+                detail::hip_fast_sampler_topk_on_stream(
+                    hip_sampler_, static_cast<const float *>(logits_->data), top_k, stream);
+                const detail::HipFastTopKResult * pinned = detail::hip_fast_sampler_wait(hip_sampler_, stream);
+                profile.fast_graph_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
+                timing_start = Clock::now();
+                detail::HipFastTopKResult result;
+                result.count = pinned->count;
+                result.max_logit = pinned->max_logit;
+                result.denom = pinned->denom;
+                std::copy_n(pinned->logits, pinned->count, result.logits);
+                std::copy_n(pinned->indices, pinned->count, result.indices);
+                profile.fast_output_read_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
+                return result;
+            }
             core::set_backend_threads(runtime_->backend(), runtime_->threads());
             timing_start = Clock::now();
             const ggml_status status = core::compute_backend_graph(runtime_->backend(), graph_, nullptr, "fish_audio.ar.fast");
@@ -1601,6 +1718,7 @@ private:
         ggml_backend_buffer_t state_buffer_ = nullptr;
 #ifdef ENGINE_HAS_HIP_FISH_FAST_SAMPLER
         void * hip_sampler_ = nullptr;
+        int fast_path_level_ = 0;
 #endif
     };
 
