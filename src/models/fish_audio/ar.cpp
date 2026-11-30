@@ -90,6 +90,18 @@ void dump_codes_if_requested(const engine::codecs::FishDacCodes & codes) {
     out << '\n';
 }
 
+#ifdef ENGINE_HAS_HIP_FISH_FAST_SAMPLER
+// The device-resident fast-AR path runs on HIP and CUDA. AUDIOCPP_FISH_FAST_PATH=0
+// keeps the host path (logits read back and sampled on the host) for A/B checks.
+bool device_fast_path_backend(core::BackendType type) {
+    if (type != core::BackendType::Hip && type != core::BackendType::Cuda) {
+        return false;
+    }
+    const char * value = std::getenv("AUDIOCPP_FISH_FAST_PATH");
+    return value == nullptr || std::string(value) != "0";
+}
+#endif
+
 struct SampleCandidate {
     int32_t index = 0;
     float probability = 0.0F;
@@ -1411,7 +1423,7 @@ private:
             }
             mask_scratch_.assign(static_cast<size_t>(config.num_codebooks), ggml_fp32_to_fp16(-INFINITY));
 #ifdef ENGINE_HAS_HIP_FISH_FAST_SAMPLER
-            if (runtime_->backend_type() == core::BackendType::Hip) {
+            if (device_fast_path_backend(runtime_->backend_type())) {
                 hip_sampler_ = detail::hip_fast_sampler_create(static_cast<int32_t>(config.vocab_size));
                 std::vector<float> embedding_table(static_cast<size_t>(config.vocab_size * config.dim));
                 for (int64_t row = 0; row < config.vocab_size; ++row) {
@@ -1526,6 +1538,8 @@ private:
         }
 
 #ifdef ENGINE_HAS_HIP_FISH_FAST_SAMPLER
+        bool has_device_sampler() const noexcept { return hip_sampler_ != nullptr; }
+
         detail::HipFastTopKResult run_topk_code(
             int32_t code,
             int64_t position,
@@ -1673,7 +1687,7 @@ private:
         }
 #ifdef ENGINE_HAS_HIP_FISH_FAST_SAMPLER
         const bool hip_resident_fast_path =
-            runtime_->backend_type() == core::BackendType::Hip &&
+            fast_graph_->has_device_sampler() &&
             options.top_k > 0 && options.top_k <= detail::kHipFastSamplerMaxTopK;
         if (hip_resident_fast_path) {
             fast_graph_->run_initial_step(slow_hidden, profile);

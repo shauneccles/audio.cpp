@@ -1,6 +1,10 @@
 #include "hip_fast_sampler.h"
 
+#ifdef ENGINE_FISH_FAST_SAMPLER_CUDA
+#include "cuda_hip_compat.h"
+#else
 #include <hip/hip_runtime.h>
+#endif
 
 #include <cmath>
 #include <cstddef>
