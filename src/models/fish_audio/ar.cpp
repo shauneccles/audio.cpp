@@ -25,7 +25,9 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -71,6 +73,22 @@ struct FishARProfile {
     int64_t fast_runs = 0;
     int64_t generated_frames = 0;
 };
+
+// Debug aid: AUDIOCPP_FISH_DUMP_CODES=<file> appends each request's generated codes
+// ("<frames> <code>..." in codebook-major order) so two builds can be checked for
+// identical tokens on the same seed.
+void dump_codes_if_requested(const engine::codecs::FishDacCodes & codes) {
+    const char * path = std::getenv("AUDIOCPP_FISH_DUMP_CODES");
+    if (path == nullptr || *path == '\0') {
+        return;
+    }
+    std::ofstream out(path, std::ios::app);
+    out << codes.frames;
+    for (const int32_t code : codes.codes) {
+        out << ' ' << code;
+    }
+    out << '\n';
+}
 
 struct SampleCandidate {
     int32_t index = 0;
@@ -955,6 +973,7 @@ public:
                     generated_frame_major[static_cast<size_t>(frame_index * out.codebooks + codebook)];
             }
         }
+        dump_codes_if_requested(out);
         log_profile(profile);
         return out;
     }
