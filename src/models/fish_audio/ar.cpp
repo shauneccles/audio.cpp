@@ -44,6 +44,10 @@ using Clock = std::chrono::steady_clock;
 constexpr int64_t kRasWindow = 10;
 constexpr float kRasHighTemperature = 1.0F;
 constexpr float kRasHighTopP = 0.9F;
+// The slow step attends over the filled part of the request's attention extent, rounded up to a multiple of
+// this many rows, rather than the whole extent: the masked tail costs the same as filled rows. The length still
+// depends only on the request and the step, so outputs stay independent of the server's history.
+constexpr int64_t kStepAttentionBucket = 256;
 
 struct FishARProfile {
     double graph_build_prefill_ms = 0.0;
@@ -1223,6 +1227,7 @@ private:
         int64_t cache_steps() const noexcept { return cache_steps_; }
         bool semantic_head() const noexcept { return lm_rows_ != runtime_->assets().config.text.vocab_size; }
         int64_t attention_steps() const noexcept { return attention_steps_; }
+        void set_request_steps(int64_t steps) noexcept { request_steps_ = steps; }
 
         FishPrefillCacheTarget prefill_target_cache() const {
             FishPrefillCacheTarget out;
@@ -1251,6 +1256,15 @@ private:
         // range and im_end; apply_semantic_bias masks every other entry to -inf), and
         // queue the small uploads instead of waiting on each.
         SlowForwardOutput run(const std::vector<float> & embedding, FishARProfile & profile, bool semantic_only = false) {
+            // This step writes row valid_steps and attends over rows [0, valid_steps], rounded up to a bucket.
+            const int64_t attention_steps = std::min(
+                request_steps_,
+                (cache_.valid_steps() + kStepAttentionBucket) / kStepAttentionBucket * kStepAttentionBucket);
+            if (attention_steps != attention_steps_) {
+                const auto build_start = Clock::now();
+                prepare_attention(attention_steps);
+                profile.graph_build_step_ms += engine::debug::elapsed_ms(build_start, Clock::now());
+            }
             if (semantic_only) {
                 return run_semantic_only(embedding, profile);
             }
@@ -1442,6 +1456,7 @@ private:
         ggml_tensor * hidden_ = nullptr;
         ggml_tensor * logits_ = nullptr;
         int64_t attention_steps_ = 0;
+        int64_t request_steps_ = 0;
         runtime::TransformerKVCache cache_;
         std::vector<ggml_fp16_t> mask_scratch_;
         ggml_gallocr_t gallocr_ = nullptr;
@@ -1768,11 +1783,9 @@ private:
             step_graph_.reset();
             step_graph_ = std::make_unique<StepGraph>(runtime_, cache_steps, semantic_head);
             profile.graph_build_step_ms += engine::debug::elapsed_ms(build_start, Clock::now());
-        } else if (step_graph_->attention_steps() != cache_steps) {
-            const auto build_start = Clock::now();
-            step_graph_->prepare_attention(cache_steps);
-            profile.graph_build_step_ms += engine::debug::elapsed_ms(build_start, Clock::now());
         }
+        // run() attends over the filled part of this extent, in kStepAttentionBucket rows.
+        step_graph_->set_request_steps(cache_steps);
     }
 
     void ensure_fast_graph(FishARProfile & profile) {
