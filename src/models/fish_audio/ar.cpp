@@ -140,6 +140,9 @@ modules::DecoderActivationCastPolicy fish_activation_cast_policy(core::BackendTy
     policy.after_qk_norm = true;
     policy.after_rope = true;
     policy.after_static_cache_update = true;
+    // The slow and fast AR keep their static KV caches in BF16 and read them through flash attention.
+    policy.skip_identity_static_cache_round =
+        backend_type == core::BackendType::Cuda || backend_type == core::BackendType::Hip;
     policy.after_attention = true;
     policy.after_attention_output = true;
     policy.after_residual = true;
