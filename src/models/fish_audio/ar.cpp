@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -826,6 +827,52 @@ FishStaticDecoderOutputs build_fish_static_decoder(
     };
 }
 
+// Batch spike (2026-12-01, not for merging): the Fish static decoder over [batch, 1, hidden] inputs, one KV lane per
+// sequence, through the framework's batched static-cache layer path. Used only by the AUDIOCPP_FISH_BATCH_BENCH bench.
+struct FishBatchedDecoderOutputs {
+    core::TensorValue hidden;
+    core::TensorValue logits;
+};
+
+FishBatchedDecoderOutputs build_fish_static_decoder_batched(
+    core::ModuleBuildContext & ctx,
+    ggml_cgraph * graph,
+    const core::TensorValue & input,
+    const core::TensorValue & positions,
+    const modules::CausalDecoderWeights & weights,
+    const modules::CausalDecoderConfig & config,
+    const core::TensorValue & attention_mask,
+    const core::TensorValue & cache_slot,
+    const std::vector<core::TensorValue> & cache_keys,
+    const std::vector<core::TensorValue> & cache_values,
+    bool norm_fastlayer_input,
+    int64_t lm_row_begin,
+    int64_t lm_rows) {
+    auto x = input;
+    const modules::DecoderLayerModule layer_module(modules::decoder_layer_config_from_stack(config.stack));
+    for (size_t i = 0; i < weights.stack.layers.size(); ++i) {
+        x = layer_module.build_with_static_cache_tail_batched(
+            ctx, graph, x, positions, weights.stack.layers[i], cache_keys[i], cache_values[i], cache_slot,
+            attention_mask).output;
+    }
+    auto hidden = modules::RMSNormModule({config.stack.hidden_size, config.stack.rms_norm_eps, true, false})
+                      .build(ctx, x, weights.final_norm);
+    auto lm_head = weights.lm_head;
+    int64_t out_rows = config.logits_size;
+    if (lm_rows > 0 && lm_rows < config.logits_size && !config.use_lm_head_bias) {
+        ggml_tensor * w = weights.lm_head.weight.tensor;
+        ggml_tensor * rows = ggml_view_2d(ctx.ggml, w, w->ne[0], lm_rows, w->nb[1],
+                                          static_cast<size_t>(lm_row_begin) * w->nb[1]);
+        lm_head.weight = core::wrap_tensor(
+            rows, core::TensorShape::from_dims({lm_rows, config.stack.hidden_size}), weights.lm_head.weight.type);
+        out_rows = lm_rows;
+    }
+    const auto logits = modules::LinearModule({config.stack.hidden_size, out_rows, config.use_lm_head_bias,
+                                               config.lm_head_precision})
+                            .build(ctx, hidden, lm_head);
+    return {norm_fastlayer_input ? hidden : x, logits};
+}
+
 }  // namespace
 
 class FishDualARWeightsRuntime {
@@ -984,9 +1031,12 @@ public:
         ++profile.generated_frames;
         step_graph_->finish_prefill(prompt.steps);
         bool ended_by_im_end = false;
+        const char * batch_bench = std::getenv("AUDIOCPP_FISH_BATCH_BENCH");
+        std::vector<float> last_input;
         for (int64_t step = 1; step < max_new_tokens; ++step) {
             timing_start = Clock::now();
             const auto input = build_slow_embedding_for_frame(assets.config, weights, frame);
+            if (batch_bench != nullptr) last_input = input;
             profile.slow_embedding_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
 #ifdef ENGINE_HAS_HIP_FISH_FAST_SAMPLER
             auto step_out = step_graph_->run(input, profile, fast_graph_->fast_path_level() >= 2);
@@ -1020,6 +1070,9 @@ public:
         }
         dump_codes_if_requested(out);
         log_profile(profile);
+        if (batch_bench != nullptr && *batch_bench != '\0' && !last_input.empty()) {
+            run_batch_bench(batch_bench, last_input, profile);
+        }
         return out;
     }
 
@@ -1285,6 +1338,10 @@ private:
         }
 
         int64_t cache_steps() const noexcept { return cache_steps_; }
+        int64_t valid_steps() const noexcept { return cache_.valid_steps(); }
+        int64_t current_end() const noexcept { return cache_.current_end(); }
+        int64_t lm_row_begin() const noexcept { return lm_row_begin_; }
+        int64_t lm_rows() const noexcept { return lm_rows_; }
         bool semantic_head() const noexcept { return lm_rows_ != runtime_->assets().config.text.vocab_size; }
 
         FishPrefillCacheTarget prefill_target_cache() const {
@@ -1766,6 +1823,282 @@ private:
         int fast_path_level_ = 0;
 #endif
     };
+
+    // Batch spike (2026-12-01, not for merging). AUDIOCPP_FISH_BATCH_BENCH=1,2,4 makes each request, after it has
+    // generated its codes, time the slow step and the fast AR at those batch sizes on its real KV cache and compare
+    // the batched outputs with the single-sequence graph's. Lines start with [BATCHBENCH] on stderr.
+    class BatchBenchGraph {
+    public:
+        BatchBenchGraph(std::shared_ptr<const FishDualARWeightsRuntime> runtime, bool fast, int64_t batch,
+                        int64_t steps, int64_t lm_row_begin, int64_t lm_rows, bool shared_position = false)
+            : runtime_(std::move(runtime)), batch_(batch), steps_(steps) {
+            const auto & full = runtime_->assets().config;
+            const auto & w = runtime_->weights();
+            dim_ = fast ? full.fast.dim : full.text.dim;
+            const int64_t heads = fast ? full.fast.n_local_heads : full.text.n_local_heads;
+            const int64_t head_dim = fast ? full.fast.head_dim : full.text.head_dim;
+            const size_t layers = fast ? w.fast_layers.size() : w.slow_layers.size();
+            constants_ = std::make_unique<core::ConstantTensorCache>(
+                runtime_->backend(), runtime_->threads(), "fish_audio.ar.batch_bench.constants", 256ull << 20);
+            state_ctx_.reset(ggml_init({64ull << 20, nullptr, true}));
+            graph_ctx_.reset(ggml_init({runtime_->graph_arena_bytes() * static_cast<size_t>(batch + 1), nullptr, true}));
+            input_ = ggml_new_tensor_3d(state_ctx_.get(), GGML_TYPE_F32, dim_, 1, batch);
+            const int64_t n_pos = shared_position ? 1 : batch;  // [1]: one RoPE over all lanes
+            position_ = ggml_new_tensor_1d(state_ctx_.get(), GGML_TYPE_I32, n_pos);
+            slot_ = ggml_new_tensor_1d(state_ctx_.get(), GGML_TYPE_I32, batch);
+            mask_ = ggml_new_tensor_4d(state_ctx_.get(), GGML_TYPE_F16, steps, 1, 1, batch);
+            const auto shape = core::TensorShape::from_dims({batch, steps, heads, head_dim});
+            for (size_t l = 0; l < layers; ++l) {
+                for (auto * list : {&keys_, &values_}) {
+                    list->push_back(core::wrap_tensor(
+                        ggml_new_tensor_4d(state_ctx_.get(), GGML_TYPE_BF16, head_dim, heads, steps, batch), shape,
+                        GGML_TYPE_BF16));
+                }
+            }
+            state_buffer_ = ggml_backend_alloc_ctx_tensors(state_ctx_.get(), runtime_->backend());
+            if (state_buffer_ == nullptr) throw std::runtime_error("batch bench: state allocation failed");
+            ggml_backend_buffer_clear(state_buffer_, 0);
+            core::ModuleBuildContext ctx{graph_ctx_.get(), "fish_audio.ar.batch_bench", runtime_->backend_type()};
+            auto input = core::make_tensor(ctx, GGML_TYPE_F32, core::TensorShape::from_dims({batch, 1, dim_}));
+            input = core::wrap_tensor(ggml_cpy(ctx.ggml, input_, input.tensor), input.shape, input.type);
+            graph_ = ggml_new_graph_custom(graph_ctx_.get(), 65536, false);
+            constants_->begin_graph();
+            modules::CausalDecoderWeights dw;
+            modules::CausalDecoderConfig config;
+            if (fast) {
+                for (const auto & layer : w.fast_layers) dw.stack.layers.push_back(bind_fast_layer(*constants_, layer, full.fast));
+                dw.final_norm = binding::norm_data(*constants_, w.fast_norm);
+                dw.lm_head = binding::linear_data(*constants_, w.fast_output);
+                config = make_fast_decoder_config(full.fast, runtime_->backend_type());
+            } else {
+                dw = bind_slow_weights(*constants_, w, full.text);
+                config = make_slow_decoder_config(full.text, runtime_->backend_type());
+            }
+            auto out = build_fish_static_decoder_batched(
+                ctx, graph_, input, core::wrap_tensor(position_, core::TensorShape::from_dims({n_pos}), GGML_TYPE_I32),
+                dw, config, core::wrap_tensor(mask_, core::TensorShape::from_dims({batch, 1, 1, steps}), GGML_TYPE_F16),
+                core::wrap_tensor(slot_, core::TensorShape::from_dims({batch}), GGML_TYPE_I32), keys_, values_,
+                fast ? true : full.norm_fastlayer_input, lm_row_begin, lm_rows);
+            hidden_ = out.hidden.tensor;
+            logits_ = out.logits.tensor;
+            ggml_set_output(hidden_);
+            ggml_set_output(logits_);
+            ggml_build_forward_expand(graph_, logits_);
+            ggml_build_forward_expand(graph_, hidden_);
+            constants_->finish_graph();
+            constants_->ensure_uploaded();
+            gallocr_ = ggml_gallocr_new(ggml_backend_get_default_buffer_type(runtime_->backend()));
+            if (gallocr_ == nullptr || !ggml_gallocr_reserve(gallocr_, graph_) || !ggml_gallocr_alloc_graph(gallocr_, graph_)) {
+                throw std::runtime_error("batch bench: graph allocation failed");
+            }
+            mask_host_.assign(static_cast<size_t>(steps * batch), ggml_fp32_to_fp16(-INFINITY));
+        }
+        ~BatchBenchGraph() {
+            core::release_backend_graph_resources(runtime_->backend(), graph_);
+            if (gallocr_ != nullptr) ggml_gallocr_free(gallocr_);
+            if (state_buffer_ != nullptr) ggml_backend_buffer_free(state_buffer_);
+        }
+        ggml_tensor * key(size_t layer) const { return keys_[layer].tensor; }
+        ggml_tensor * value(size_t layer) const { return values_[layer].tensor; }
+        // Lane b attends to rows [0, visible[b]] of its own lane and writes this step's K/V at row slot[b].
+        void set_mask_prefix(const std::vector<int64_t> & visible_last) {
+            std::fill(mask_host_.begin(), mask_host_.end(), ggml_fp32_to_fp16(-INFINITY));
+            for (int64_t b = 0; b < batch_; ++b) {
+                std::fill_n(mask_host_.begin() + b * steps_, visible_last[b] + 1, ggml_fp32_to_fp16(0.0F));
+            }
+            ggml_backend_tensor_set(mask_, mask_host_.data(), 0, mask_host_.size() * sizeof(ggml_fp16_t));
+        }
+        void open_row(int64_t b, int64_t row) {  // one fp16 per lane per step, as the single-sequence graph does
+            const auto visible = ggml_fp32_to_fp16(0.0F);
+            ggml_backend_tensor_set(mask_, &visible, static_cast<size_t>(b * steps_ + row) * sizeof(ggml_fp16_t), sizeof(visible));
+        }
+        void run(const std::vector<float> & inputs, const std::vector<int32_t> & positions, const std::vector<int32_t> & rows) {
+            std::vector<int32_t> slots(static_cast<size_t>(batch_));
+            for (int64_t b = 0; b < batch_; ++b) slots[b] = static_cast<int32_t>(b * steps_ + rows[b]);
+            ggml_backend_tensor_set(position_, positions.data(), 0, ggml_nbytes(position_));
+            ggml_backend_tensor_set(slot_, slots.data(), 0, slots.size() * sizeof(int32_t));
+            ggml_backend_tensor_set(input_, inputs.data(), 0, inputs.size() * sizeof(float));
+            if (core::compute_backend_graph(runtime_->backend(), graph_, nullptr, "fish_audio.ar.batch_bench") != GGML_STATUS_SUCCESS) {
+                throw std::runtime_error("batch bench: compute failed");
+            }
+            ggml_backend_synchronize(runtime_->backend());
+        }
+        std::vector<float> hidden() const { return read(hidden_); }
+        std::vector<float> logits() const { return read(logits_); }
+        int64_t dim() const { return dim_; }
+    private:
+        static std::vector<float> read(ggml_tensor * t) {
+            std::vector<float> out(static_cast<size_t>(ggml_nelements(t)));
+            ggml_backend_tensor_get(t, out.data(), 0, out.size() * sizeof(float));
+            return out;
+        }
+        std::shared_ptr<const FishDualARWeightsRuntime> runtime_;
+        int64_t batch_ = 1, steps_ = 0, dim_ = 0;
+        std::unique_ptr<core::ConstantTensorCache> constants_;
+        std::unique_ptr<ggml_context, GgmlContextDeleter> state_ctx_, graph_ctx_;
+        ggml_tensor * input_ = nullptr, * position_ = nullptr, * slot_ = nullptr, * mask_ = nullptr;
+        ggml_tensor * hidden_ = nullptr, * logits_ = nullptr;
+        std::vector<core::TensorValue> keys_, values_;
+        std::vector<ggml_fp16_t> mask_host_;
+        ggml_cgraph * graph_ = nullptr;
+        ggml_gallocr_t gallocr_ = nullptr;
+        ggml_backend_buffer_t state_buffer_ = nullptr;
+    };
+
+    static void compare(const char * what, int64_t batch, int64_t lane, const float * a, const float * b, size_t n) {
+        size_t same = 0;
+        double max_abs = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            if (std::memcmp(&a[i], &b[i], sizeof(float)) == 0) ++same;
+            max_abs = std::max(max_abs, static_cast<double>(std::fabs(a[i] - b[i])));
+        }
+        std::fprintf(stderr, "[BATCHBENCH] identity %s B=%lld lane=%lld bit_identical=%zu/%zu max_abs_diff=%.3g\n", what,
+                     static_cast<long long>(batch), static_cast<long long>(lane), same, n, max_abs);
+    }
+
+    void run_batch_bench(const char * spec, const std::vector<float> & last_input, FishARProfile & profile) {
+        using Ms = std::chrono::duration<double, std::milli>;
+        std::vector<int64_t> sizes;
+        for (const char * p = spec; *p != '\0';) {
+            char * end = nullptr;
+            const long v = std::strtol(p, &end, 10);
+            if (end == p) break;
+            if (v >= 1 && v <= 16) sizes.push_back(v);
+            p = *end == ',' ? end + 1 : end;
+        }
+        const char * env_steps = std::getenv("AUDIOCPP_FISH_BATCH_BENCH_STEPS");
+        int64_t n_steps = env_steps != nullptr ? std::atoll(env_steps) : 48;
+        const auto & full = runtime_->assets().config;
+        const int64_t cache_steps = step_graph_->cache_steps();
+        const int64_t valid = step_graph_->valid_steps();
+        const int64_t pos0 = step_graph_->current_end();
+        n_steps = std::min<int64_t>(n_steps, cache_steps - valid - 2);
+        if (n_steps < 4) return;
+        const bool sem = step_graph_->semantic_head();
+        // The request's real KV prefix, per layer, to seed every lane.
+        const auto target = step_graph_->prefill_target_cache();
+        const size_t row_bytes = target.keys.front().tensor->nb[2];
+        std::vector<std::vector<uint8_t>> kh(target.keys.size()), vh(target.keys.size());
+        for (size_t l = 0; l < target.keys.size(); ++l) {
+            kh[l].resize(row_bytes * valid);
+            vh[l].resize(row_bytes * valid);
+            ggml_backend_tensor_get(target.keys[l].tensor, kh[l].data(), 0, kh[l].size());
+            ggml_backend_tensor_get(target.values[l].tensor, vh[l].data(), 0, vh[l].size());
+        }
+        // Single-sequence reference: the request's own step graph, same input, n_steps steps.
+        auto t0 = Clock::now();
+        const auto ref = step_graph_->run(last_input, profile, sem);
+        for (int64_t s = 1; s < n_steps; ++s) step_graph_->run(last_input, profile, sem);
+        const double single_ms = Ms(Clock::now() - t0).count() / static_cast<double>(n_steps);
+        std::fprintf(stderr, "[BATCHBENCH] slow single steps=%lld ms_per_step=%.3f cache_steps=%lld valid=%lld semantic_head=%d\n",
+                     static_cast<long long>(n_steps), single_ms, static_cast<long long>(cache_steps),
+                     static_cast<long long>(valid), sem ? 1 : 0);
+        const int64_t lm_begin = step_graph_->lm_row_begin();
+        const int64_t lm_rows = step_graph_->lm_rows();
+        const int64_t cmp_begin = sem ? std::max<int64_t>(0, full.semantic_start_token_id) : 0;
+        const int64_t cmp_end = sem ? full.semantic_end_token_id : full.text.vocab_size - 1;
+        for (const int64_t b : sizes) {
+            BatchBenchGraph g(runtime_, false, b, cache_steps, lm_begin, lm_rows);
+            for (size_t l = 0; l < kh.size(); ++l) {
+                for (int64_t lane = 0; lane < b; ++lane) {
+                    ggml_backend_tensor_set(g.key(l), kh[l].data(), static_cast<size_t>(lane) * g.key(l)->nb[3], kh[l].size());
+                    ggml_backend_tensor_set(g.value(l), vh[l].data(), static_cast<size_t>(lane) * g.value(l)->nb[3], vh[l].size());
+                }
+            }
+            g.set_mask_prefix(std::vector<int64_t>(static_cast<size_t>(b), valid));
+            std::vector<float> inputs;
+            for (int64_t lane = 0; lane < b; ++lane) inputs.insert(inputs.end(), last_input.begin(), last_input.end());
+            std::vector<int32_t> pos(static_cast<size_t>(b), static_cast<int32_t>(pos0));
+            std::vector<int32_t> rows(static_cast<size_t>(b), static_cast<int32_t>(valid));
+            g.run(inputs, pos, rows);
+            const auto h = g.hidden();
+            const auto lg = g.logits();
+            for (int64_t lane = 0; lane < b; ++lane) {
+                compare("slow_hidden", b, lane, h.data() + lane * g.dim(), ref.hidden.data(), static_cast<size_t>(g.dim()));
+                compare("slow_logits", b, lane, lg.data() + lane * lm_rows + (cmp_begin - lm_begin),
+                        ref.logits.data() + cmp_begin, static_cast<size_t>(cmp_end - cmp_begin + 1));
+            }
+            t0 = Clock::now();
+            for (int64_t s = 1; s < n_steps; ++s) {
+                for (int64_t lane = 0; lane < b; ++lane) {
+                    ++pos[lane];
+                    ++rows[lane];
+                    g.open_row(lane, rows[lane]);
+                }
+                g.run(inputs, pos, rows);
+                (void)g.logits();  // every lane's head rows and hidden state come back to the host, as on a real step
+                (void)g.hidden();
+            }
+            const double ms = Ms(Clock::now() - t0).count() / static_cast<double>(n_steps - 1);
+            std::fprintf(stderr, "[BATCHBENCH] slow B=%lld ms_per_step=%.3f ms_per_seq_step=%.3f speedup_vs_single=%.3f\n",
+                         static_cast<long long>(b), ms, ms / static_cast<double>(b), single_ms * static_cast<double>(b) / ms);
+        }
+        // Controls for the identity lines above. (a) B=1 over a longer static cache (+256 rows, all masked): the kind of
+        // change the server already makes between requests when its step graph grows. (b) B=2 with one shared
+        // position tensor, which skips the per-lane RoPE slices.
+        const auto probe = [&](const char * what, int64_t b, int64_t steps, bool shared) {
+            BatchBenchGraph g(runtime_, false, b, steps, lm_begin, lm_rows, shared);
+            for (size_t l = 0; l < kh.size(); ++l) {
+                for (int64_t lane = 0; lane < b; ++lane) {
+                    ggml_backend_tensor_set(g.key(l), kh[l].data(), static_cast<size_t>(lane) * g.key(l)->nb[3], kh[l].size());
+                    ggml_backend_tensor_set(g.value(l), vh[l].data(), static_cast<size_t>(lane) * g.value(l)->nb[3], vh[l].size());
+                }
+            }
+            g.set_mask_prefix(std::vector<int64_t>(static_cast<size_t>(b), valid));
+            std::vector<float> inputs;
+            for (int64_t lane = 0; lane < b; ++lane) inputs.insert(inputs.end(), last_input.begin(), last_input.end());
+            g.run(inputs, std::vector<int32_t>(static_cast<size_t>(b), static_cast<int32_t>(pos0)),
+                  std::vector<int32_t>(static_cast<size_t>(b), static_cast<int32_t>(valid)));
+            const auto h = g.hidden();
+            const auto lg = g.logits();
+            compare(what, b, 0, h.data(), ref.hidden.data(), static_cast<size_t>(g.dim()));
+            compare(what, b, 0, lg.data() + (cmp_begin - lm_begin), ref.logits.data() + cmp_begin,
+                    static_cast<size_t>(cmp_end - cmp_begin + 1));
+        };
+        probe("control_longer_cache_hidden_then_logits", 1, cache_steps + 256, false);
+        probe("control_shared_position_hidden_then_logits", 2, cache_steps, true);
+        // Fast AR: num_codebooks steps a frame. Single = this request's FastGraph (host logits read); batched = the
+        // same decoder over B lanes. Input: the slow hidden state, for every codebook (cost does not depend on it).
+        const int64_t ncb = full.fast.num_codebooks;
+        const int64_t frames = 24;
+        std::vector<float> fin(static_cast<size_t>(full.fast.dim), 0.01F);
+        if (static_cast<int64_t>(ref.hidden.size()) == full.fast.dim) fin = ref.hidden;
+        t0 = Clock::now();
+        for (int64_t f = 0; f < frames; ++f) {
+            for (int64_t cb = 0; cb < ncb; ++cb) (void)fast_graph_->run(fin, cb, profile);
+        }
+        const double fast_single = Ms(Clock::now() - t0).count() / static_cast<double>(frames);
+        std::fprintf(stderr, "[BATCHBENCH] fast single codebooks=%lld ms_per_frame=%.3f\n", static_cast<long long>(ncb), fast_single);
+        std::vector<float> fast_ref;
+        for (const int64_t b : sizes) {
+            BatchBenchGraph g(runtime_, true, b, ncb, 0, -1);
+            std::vector<float> inputs;
+            for (int64_t lane = 0; lane < b; ++lane) inputs.insert(inputs.end(), fin.begin(), fin.end());
+            double ms = 0.0;
+            for (int64_t f = 0; f < frames + 1; ++f) {
+                const auto start = Clock::now();
+                g.set_mask_prefix(std::vector<int64_t>(static_cast<size_t>(b), 0));
+                for (int64_t cb = 0; cb < ncb; ++cb) {
+                    if (cb > 0) for (int64_t lane = 0; lane < b; ++lane) g.open_row(lane, cb);
+                    g.run(inputs, std::vector<int32_t>(static_cast<size_t>(b), static_cast<int32_t>(cb)),
+                          std::vector<int32_t>(static_cast<size_t>(b), static_cast<int32_t>(cb)));
+                    const auto lg = g.logits();
+                    if (f == 0 && cb == 0) {
+                        if (fast_ref.empty()) fast_ref.assign(lg.begin(), lg.begin() + full.fast.vocab_size);
+                        for (int64_t lane = 0; lane < b; ++lane) {
+                            compare("fast_logits_vs_B1", b, lane, lg.data() + lane * full.fast.vocab_size, fast_ref.data(),
+                                    static_cast<size_t>(full.fast.vocab_size));
+                        }
+                    }
+                }
+                if (f > 0) ms += Ms(Clock::now() - start).count();  // frame 0 warms the CUDA graph
+            }
+            ms /= static_cast<double>(frames);
+            std::fprintf(stderr, "[BATCHBENCH] fast B=%lld ms_per_frame=%.3f ms_per_seq_frame=%.3f speedup_vs_single=%.3f\n",
+                         static_cast<long long>(b), ms, ms / static_cast<double>(b), fast_single * static_cast<double>(b) / ms);
+        }
+        std::fflush(stderr);
+    }
 
     void ensure_prefill_graph(int64_t steps, FishARProfile & profile) {
         if (!prefill_graph_ || prefill_graph_->steps() != steps) {
