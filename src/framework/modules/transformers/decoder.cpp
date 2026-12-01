@@ -331,6 +331,23 @@ bool flash_branches_allowed(const DecoderLayerConfig & config) {
     return config.runtime.attention.allow_flash_attention;
 }
 
+// Opt-in (DecoderActivationCastPolicy::skip_identity_static_cache_round). Rounding a static cache that is already
+// stored in BF16 to BF16 and widening it to F32 leaves every value unchanged. When the cache then only feeds the
+// flash-attention view path on CUDA/HIP, whose kernels convert K/V to F16 themselves (bf16 -> float -> half gives the
+// same halves as the F32 copy did), the round trip only costs whole-cache copies in every layer and decode step.
+bool static_cache_round_is_identity(
+    const core::ModuleBuildContext & ctx,
+    const DecoderLayerConfig & config,
+    const core::TensorValue & cache_key,
+    const core::TensorValue & cache_value) {
+    return config.activation_cast.skip_identity_static_cache_round &&
+        (ctx.backend_type == core::BackendType::Cuda || ctx.backend_type == core::BackendType::Hip) &&
+        config.activation_cast.type == GGML_TYPE_BF16 &&
+        cache_key.type == GGML_TYPE_BF16 && cache_value.type == GGML_TYPE_BF16 &&
+        flash_branches_allowed(config) &&
+        config.runtime.attention.static_mode == DecoderAttentionMode::FlashGroupedViewKV;
+}
+
 QKVProjections build_qkv_projections(
     core::ModuleBuildContext & ctx,
     const core::TensorValue & input,
@@ -868,7 +885,8 @@ DecoderLayerOutputs DecoderLayerModule::build_static_cache_impl(
                                     : set_rows.build(ctx, cache_key, k, *cache_slot);
         attention_value_cache = block ? set_rows.build_block(ctx, cache_value, v, *cache_slot)
                                       : set_rows.build(ctx, cache_value, v, *cache_slot);
-        if (config_.activation_cast.enabled && config_.activation_cast.after_static_cache_update) {
+        if (config_.activation_cast.enabled && config_.activation_cast.after_static_cache_update &&
+            !static_cache_round_is_identity(ctx, config_, cache_key, cache_value)) {
             attention_key_cache = activation_cast(ctx, attention_key_cache, config_.activation_cast);
             attention_value_cache = activation_cast(ctx, attention_value_cache, config_.activation_cast);
         }
@@ -1044,7 +1062,8 @@ DecoderLayerOutputs DecoderLayerModule::build_with_static_cache_tail_batched(
     });
     auto attention_key_cache = set_rows.build(ctx, cache_key, k, cache_slot);
     auto attention_value_cache = set_rows.build(ctx, cache_value, v, cache_slot);
-    if (config_.activation_cast.enabled && config_.activation_cast.after_static_cache_update) {
+    if (config_.activation_cast.enabled && config_.activation_cast.after_static_cache_update &&
+        !static_cache_round_is_identity(ctx, config_, cache_key, cache_value)) {
         attention_key_cache = activation_cast(ctx, attention_key_cache, config_.activation_cast);
         attention_value_cache = activation_cast(ctx, attention_value_cache, config_.activation_cast);
     }

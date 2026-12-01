@@ -74,6 +74,11 @@ struct DecoderActivationCastPolicy {
     // Qwen rounds normalized activations before applying the norm weight.
     std::optional<ggml_type> norm_intermediate_type = std::nullopt;
     std::optional<ggml_type> rope_intermediate_type = std::nullopt;
+    // Opt-in: with after_static_cache_update, type BF16 and a BF16 static cache that feeds only the CUDA/HIP
+    // flash-attention view path (static_mode FlashGroupedViewKV), skip the cache's BF16 -> BF16 -> F32 round trip.
+    // The values are unchanged and the flash-attention kernel converts K/V to F16 itself; the round trip only adds
+    // whole-cache copies per layer and decode step.
+    bool skip_identity_static_cache_round = false;
 };
 
 struct DecoderAttentionPolicy {
