@@ -11,6 +11,22 @@
 #include <variant>
 
 namespace engine::moe::detail {
+namespace {
+// Queue a graph on the backend's stream and return without waiting. Everything an expert run queues (uploads, graphs, the
+// scatter) is ordered by that one stream, so the run needs no host wait between its steps; ExpertProgram::run documents the
+// one contract this changes. A host plan (CPU backend) has no stream and still runs to completion here.
+ggml_status launch_graph(const core::ExecutionContext & execution, ggml_cgraph * graph, core::HostGraphPlan & plan, const char * label) {
+    if (plan.active() || core::is_host_backend(execution.backend())) return core::compute_graph(execution, graph, plan, label);
+    return ggml_backend_graph_compute_async(execution.backend(), graph);
+}
+// Queue a host-to-device upload on the backend's stream. The buffer-level ggml_backend_tensor_set goes through
+// cudaStreamPerThread and waits, which neither orders with the backend's stream nor overlaps it. The runtime stages
+// pageable memory before it returns, so the host buffer may be refilled at once.
+void upload(const core::ExecutionContext & execution, ggml_tensor * tensor, const void * data, size_t bytes) {
+    ggml_backend_tensor_set_async(execution.backend(), tensor, data, 0, bytes);
+}
+}
+
 class ExpertProgram::Impl {
 public:
     // Bucket views must satisfy the buffer provider's offset alignment. Slot
@@ -557,16 +573,17 @@ uint64_t ExpertProgram::Impl::run_direct(Layer & binding) {
     const auto & mapped = binding.store ? binding.store->stage(binding.group, logical_ids) : logical_ids;
     if (binding.cpu_staged) {
         auto & host = *cpu_stage;
-        ggml_backend_tensor_get(hidden, host.hidden->data, 0, ggml_nbytes(hidden));
+        ggml_backend_tensor_get_async(execution.backend(), hidden, host.hidden->data, 0, ggml_nbytes(hidden));
+        ggml_backend_synchronize(execution.backend());
         ggml_backend_tensor_set(host.source, mapped.data(), 0, mapped.size() * sizeof(int32_t));
         host.graphs.compute(binding.cpu_graphs.front());
         const auto * output = binding.cpu_outputs.front();
         ggml_backend_tensor_get(output, host.batch_output.data(), 0, ggml_nbytes(output));
-        ggml_backend_tensor_set(result, host.batch_output.data(), 0, ggml_nbytes(output));
+        upload(execution, result, host.batch_output.data(), ggml_nbytes(output));
         stats.cpu_assignments += logical_ids.size();
     } else {
-        ggml_backend_tensor_set(ids, mapped.data(), 0, mapped.size() * sizeof(int32_t));
-        if (core::compute_graph(execution, binding.graphs.front(), *binding.plans.front(), "framework.moe.staged") != GGML_STATUS_SUCCESS)
+        upload(execution, ids, mapped.data(), mapped.size() * sizeof(int32_t));
+        if (launch_graph(execution, binding.graphs.front(), *binding.plans.front(), "framework.moe.staged") != GGML_STATUS_SUCCESS)
             throw std::runtime_error("staged MoE expert execution failed");
         if (core::is_host_backend(execution.backend())) stats.cpu_assignments += logical_ids.size();
         else stats.gpu_assignments += logical_ids.size();
@@ -578,7 +595,8 @@ uint64_t ExpertProgram::Impl::run_direct(Layer & binding) {
 uint64_t ExpertProgram::Impl::run_cpu_staged(Layer & binding, const std::vector<int32_t> & experts) {
     auto & s = *this;
     auto & host = *s.cpu_stage;
-    ggml_backend_tensor_get(s.hidden, host.hidden->data, 0, ggml_nbytes(s.hidden));
+    ggml_backend_tensor_get_async(s.execution.backend(), s.hidden, host.hidden->data, 0, ggml_nbytes(s.hidden));
+    ggml_backend_synchronize(s.execution.backend());
     uint64_t work_rows = 0;
     for (size_t first = 0; first < experts.size(); first += s.config.cache_slots) {
         auto & group = s.group;
@@ -629,16 +647,20 @@ uint64_t ExpertProgram::Impl::run_cpu_staged(Layer & binding, const std::vector<
             work_rows += rows;
         }
     }
-    ggml_backend_tensor_set(s.outputs, host.ordered_output.data(), 0, host.ordered_output.size() * sizeof(float));
+    upload(s.execution, s.outputs, host.ordered_output.data(), host.ordered_output.size() * sizeof(float));
     return work_rows;
 }
 
 uint64_t ExpertProgram::Impl::run_gpu(Layer & binding, const std::vector<int32_t> & experts) {
     auto & s = *this;
     uint64_t work_rows = 0;
+    bool launched = false;
     for (size_t first = 0; first < experts.size(); first += s.config.cache_slots) {
         auto & group = s.group;
         group.assign(experts.begin() + first, experts.begin() + std::min(experts.size(), first + static_cast<size_t>(s.config.cache_slots)));
+        // Staging overwrites cache slots through the buffer-level copy, which the backend's stream does not order: the
+        // previous group's graphs must have finished reading them.
+        if (launched) ggml_backend_synchronize(s.execution.backend());
         const auto & mapped = binding.store->stage(binding.group, group);
         size_t maximum = 0;
         for (auto expert : group) maximum = std::max(maximum, s.assignment_counts[static_cast<size_t>(expert)]);
@@ -662,16 +684,18 @@ uint64_t ExpertProgram::Impl::run_gpu(Layer & binding, const std::vector<int32_t
                         targets[execution_row] = static_cast<Index>(assignment);
                     }
                 }
-                ggml_backend_tensor_set(s.source, s.source_rows.data(), 0, rows * sizeof(int32_t));
-                ggml_backend_tensor_set(s.target, targets.data(), 0, rows * sizeof(Index));
+                upload(s.execution, s.source, s.source_rows.data(), rows * sizeof(int32_t));
+                upload(s.execution, s.target, targets.data(), rows * sizeof(Index));
             }, s.target_rows);
             const auto index = static_cast<size_t>(bucket - s.config.rows_per_expert.begin());
             auto * graph = binding.graphs[index];
             const auto started = s.requirements.phase_times ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            if (core::compute_graph(s.execution, graph, *binding.plans[index], "framework.moe.staged") != GGML_STATUS_SUCCESS)
+            if (launch_graph(s.execution, graph, *binding.plans[index], "framework.moe.staged") != GGML_STATUS_SUCCESS)
                 throw std::runtime_error("staged MoE expert execution failed");
+            launched = true;
             const bool host_backend = core::is_host_backend(s.execution.backend());
             if (s.requirements.phase_times) {
+                ggml_backend_synchronize(s.execution.backend());  // the phase time is the graph's, not its launch's
                 if (host_backend) s.stats.cpu_ms += debug::elapsed_ms(started);
                 else s.stats.gpu_ms += debug::elapsed_ms(started);
             }
@@ -712,11 +736,12 @@ uint64_t ExpertProgram::Impl::run_hybrid(Layer & binding, const PlacementDecisio
             host.expert_ids[row] = expert;
             targets[row++] = static_cast<Index>(assignment);
         }
-        ggml_backend_tensor_set(cpu_target, targets.data(), 0, rows * sizeof(Index));
+        upload(execution, cpu_target, targets.data(), rows * sizeof(Index));
     }, host.target_rows);
     // Only activations cross the device boundary; expert payloads stay native
     // in the mapped/pinned host bank. CPU work overlaps uploads/GPU execution.
-    ggml_backend_tensor_get(hidden, host.hidden->data, 0, ggml_nbytes(hidden));
+    ggml_backend_tensor_get_async(execution.backend(), hidden, host.hidden->data, 0, ggml_nbytes(hidden));
+    ggml_backend_synchronize(execution.backend());
     ggml_backend_tensor_set(host.source, host.source_rows.data(), 0, rows * sizeof(int32_t));
     ggml_backend_tensor_set(host.ids, host.expert_ids.data(), 0, rows * sizeof(int32_t));
     host.launch(binding, bucket);
@@ -742,10 +767,11 @@ uint64_t ExpertProgram::Impl::run_hybrid(Layer & binding, const PlacementDecisio
     const auto * output = binding.cpu_outputs[bucket];
     ggml_backend_tensor_set_async(execution.backend(), cpu_output, output->data, 0, ggml_nbytes(output));
     auto * scatter = host.scatter[bucket];
-    if (core::compute_graph(execution, scatter, *host.scatter_plans[bucket], "framework.moe.cpu_merge") != GGML_STATUS_SUCCESS)
+    if (launch_graph(execution, scatter, *host.scatter_plans[bucket], "framework.moe.cpu_merge") != GGML_STATUS_SUCCESS)
         throw std::runtime_error("hybrid MoE output scatter failed");
-    // The synchronous merge also completes the upload before the next CPU
-    // graph can reuse its scratch. Mixing remains in original logical order.
+    // The upload reads the CPU graph's output in place and the scatter is only queued, so the next CPU graph may not start
+    // until the stream has drained: the caller's next graph compute or the next run's hidden read provides that wait before
+    // it launches. Mixing remains in original logical order.
     return work_rows + rows;
 }
 
