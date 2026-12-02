@@ -123,7 +123,10 @@ struct FishDualARWeights {
 };
 
 struct SlowForwardOutput {
+    // The logits of vocabulary ids [logits_begin, logits_begin + logits.size()). The semantic-only step reads
+    // back just the window the sampler can pick from.
     std::vector<float> logits;
+    int64_t logits_begin = 0;
     std::vector<float> hidden;
 };
 
@@ -485,11 +488,15 @@ struct SampleState {
     std::vector<int32_t> previous_main;
 };
 
+// logits holds the vocabulary ids [index_offset, index_offset + logits.size()) of a source_size-entry row
+// (0: logits.size()); the candidates carry vocabulary ids, and the exponential race draws against source_size.
 SampleDistribution logits_to_distribution(
     const std::vector<float> & logits,
     float temperature,
     float top_p,
-    int top_k) {
+    int top_k,
+    int64_t index_offset = 0,
+    size_t source_size = 0) {
     if (logits.empty()) {
         throw std::runtime_error("Fish Audio sampling requires non-empty logits");
     }
@@ -531,18 +538,19 @@ SampleDistribution logits_to_distribution(
         cumulative += prob;
         const bool remove = cumulative > static_cast<double>(top_p) && i != 0;
         if (!remove) {
-            kept.push_back({index, 0.0F});
+            kept.push_back({static_cast<int32_t>(index + index_offset), 0.0F});
         }
     }
     float filtered_max = -std::numeric_limits<float>::infinity();
     const float temperature_scale = std::max(temperature, 1.0e-5F);
     for (const auto & candidate : kept) {
-        filtered_max = std::max(filtered_max, logits[static_cast<size_t>(candidate.index)] / temperature_scale);
+        filtered_max = std::max(
+            filtered_max, logits[static_cast<size_t>(candidate.index - index_offset)] / temperature_scale);
     }
     double filtered_denom = 0.0;
     for (auto & candidate : kept) {
         candidate.probability =
-            std::exp(logits[static_cast<size_t>(candidate.index)] / temperature_scale - filtered_max);
+            std::exp(logits[static_cast<size_t>(candidate.index - index_offset)] / temperature_scale - filtered_max);
         filtered_denom += candidate.probability;
     }
     if (filtered_denom <= 0.0) {
@@ -551,7 +559,7 @@ SampleDistribution logits_to_distribution(
     for (auto & candidate : kept) {
         candidate.probability = static_cast<float>(static_cast<double>(candidate.probability) / filtered_denom);
     }
-    return {logits.size(), std::move(kept)};
+    return {source_size != 0 ? source_size : logits.size(), std::move(kept)};
 }
 
 int32_t sample_from_distribution(
@@ -599,8 +607,10 @@ int32_t sample_from_logits(
     float top_p,
     int top_k,
     SampleState & state,
-    const sampling::TorchCudaSamplingPolicy & policy) {
-    const auto distribution = logits_to_distribution(logits, temperature, top_p, top_k);
+    const sampling::TorchCudaSamplingPolicy & policy,
+    int64_t index_offset = 0,
+    size_t source_size = 0) {
+    const auto distribution = logits_to_distribution(logits, temperature, top_p, top_k, index_offset, source_size);
     return sample_from_distribution(distribution, state, policy);
 }
 
@@ -652,18 +662,43 @@ int32_t sample_from_hip_topk(
 }
 #endif
 
-std::vector<float> apply_semantic_bias(
+// The slow step's logits the sampler can pick from: the semantic range and im_end, as the window of vocabulary
+// ids that spans them. Every other id is -inf in the full row and is left out here; the finite entries and their
+// order are the same, so the draw is too. 'logits' covers ids [logits_begin, logits_begin + logits.size()) of a
+// vocab_size-entry row and must cover the window.
+struct SemanticWindow {
+    std::vector<float> logits;
+    int64_t begin = 0;
+    size_t vocab_size = 0;
+};
+
+SemanticWindow apply_semantic_bias(
     const FishAudioConfig & config,
     int32_t im_end_id,
-    const std::vector<float> & logits) {
-    std::vector<float> out(logits.size(), -std::numeric_limits<float>::infinity());
-    const int64_t begin = std::max<int64_t>(0, config.semantic_start_token_id);
-    const int64_t end = std::min<int64_t>(static_cast<int64_t>(logits.size()) - 1, config.semantic_end_token_id);
-    for (int64_t i = begin; i <= end; ++i) {
-        out[static_cast<size_t>(i)] = logits[static_cast<size_t>(i)];
+    const std::vector<float> & logits,
+    int64_t logits_begin,
+    size_t vocab_size) {
+    const int64_t sem_begin = std::max<int64_t>(0, config.semantic_start_token_id);
+    const int64_t sem_end = std::min<int64_t>(static_cast<int64_t>(vocab_size) - 1, config.semantic_end_token_id);
+    const bool has_im_end = im_end_id >= 0 && static_cast<size_t>(im_end_id) < vocab_size;
+    int64_t begin = sem_begin;
+    int64_t end = sem_end;
+    if (has_im_end) {
+        begin = std::min<int64_t>(begin, im_end_id);
+        end = std::max<int64_t>(end, im_end_id);
     }
-    if (im_end_id >= 0 && static_cast<size_t>(im_end_id) < logits.size()) {
-        out[static_cast<size_t>(im_end_id)] = logits[static_cast<size_t>(im_end_id)];
+    if (begin < logits_begin || end >= logits_begin + static_cast<int64_t>(logits.size())) {
+        throw std::runtime_error("Fish Audio slow logits do not cover the sampling window");
+    }
+    SemanticWindow out{
+        std::vector<float>(static_cast<size_t>(end - begin + 1), -std::numeric_limits<float>::infinity()),
+        begin,
+        vocab_size};
+    for (int64_t i = sem_begin; i <= sem_end; ++i) {
+        out.logits[static_cast<size_t>(i - begin)] = logits[static_cast<size_t>(i - logits_begin)];
+    }
+    if (has_im_end) {
+        out.logits[static_cast<size_t>(im_end_id - begin)] = logits[static_cast<size_t>(im_end_id - logits_begin)];
     }
     return out;
 }
@@ -947,7 +982,7 @@ public:
         auto prefill = prefill_graph_->run(embeddings, profile);
         std::vector<int32_t> generated_frame_major;
         generated_frame_major.reserve(static_cast<size_t>(max_new_tokens * assets.config.fast.num_codebooks));
-        auto frame = sample_frame(prefill.forward.logits, prefill.forward.hidden, options, sample, false, profile);
+        auto frame = sample_frame(prefill.forward.logits, prefill.forward.logits_begin, prefill.forward.hidden, options, sample, false, profile);
         if (frame.front() == im_end_id()) {
             log_profile(profile);
             return engine::codecs::FishDacCodes{{}, assets.config.fast.num_codebooks, 0};
@@ -968,7 +1003,7 @@ public:
             // The last frame is discarded on a length-limited generation.
             // Only publish it once a subsequent decoding step has started.
             if (on_frame) on_frame(std::vector<int32_t>(frame.begin() + 1, frame.end()));
-            frame = sample_frame(step_out.logits, step_out.hidden, options, sample, true, profile);
+            frame = sample_frame(step_out.logits, step_out.logits_begin, step_out.hidden, options, sample, true, profile);
             if (frame.front() == im_end_id()) {
                 ended_by_im_end = true;
                 break;
@@ -1337,22 +1372,31 @@ private:
             }
             cache_.advance_after_direct_append(1);
             SlowForwardOutput out;
-            out.logits.assign(static_cast<size_t>(config.vocab_size), -std::numeric_limits<float>::infinity());
             out.hidden.resize(static_cast<size_t>(config.dim));
             timing_start = Clock::now();
             const int64_t begin = std::max<int64_t>(0, full.semantic_start_token_id);
             const int64_t end = std::min<int64_t>(config.vocab_size - 1, full.semantic_end_token_id);
+            const int64_t im_end = full.im_end_token_id;
+            const bool has_im_end = im_end >= 0 && im_end < config.vocab_size;
+            // Only the window from the lowest to the highest id the sampler can pick; the ids between the
+            // semantic range and im_end stay -inf, as in the full row.
+            const int64_t window_begin = has_im_end ? std::min(begin, im_end) : begin;
+            const int64_t window_end = has_im_end ? std::max(end, im_end) : end;
+            out.logits_begin = window_begin;
+            out.logits.assign(
+                static_cast<size_t>(std::max<int64_t>(0, window_end - window_begin + 1)),
+                -std::numeric_limits<float>::infinity());
             if (end >= begin) {
                 ggml_backend_tensor_get(
                     logits_,
-                    out.logits.data() + begin,
+                    out.logits.data() + (begin - window_begin),
                     static_cast<size_t>(begin - lm_row_begin_) * sizeof(float),
                     static_cast<size_t>(end - begin + 1) * sizeof(float));
             }
-            const int64_t im_end = full.im_end_token_id;
-            if (im_end >= 0 && im_end < config.vocab_size && (im_end < begin || im_end > end)) {
+            if (has_im_end && (im_end < begin || im_end > end)) {
                 ggml_backend_tensor_get(
-                    logits_, out.logits.data() + im_end, static_cast<size_t>(im_end - lm_row_begin_) * sizeof(float),
+                    logits_, out.logits.data() + (im_end - window_begin),
+                    static_cast<size_t>(im_end - lm_row_begin_) * sizeof(float),
                     sizeof(float));
             }
             ggml_backend_tensor_get(hidden_, out.hidden.data(), 0, out.hidden.size() * sizeof(float));
@@ -1805,6 +1849,7 @@ private:
 
     std::vector<int32_t> sample_frame(
         const std::vector<float> & slow_logits,
+        int64_t slow_logits_begin,
         const std::vector<float> & slow_hidden,
         const FishAudioGenerationOptions & options,
         SampleState & sample,
@@ -1813,25 +1858,30 @@ private:
         const auto & config = runtime_->assets().config;
         const auto & weights = runtime_->weights();
         auto timing_start = Clock::now();
-        const auto biased = apply_semantic_bias(config, im_end_id(), slow_logits);
+        const auto biased = apply_semantic_bias(
+            config, im_end_id(), slow_logits, slow_logits_begin, static_cast<size_t>(config.text.vocab_size));
         profile.sample_bias_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
         timing_start = Clock::now();
         int32_t main_token = sample_from_logits(
-            biased,
+            biased.logits,
             options.temperature,
             options.top_p,
             options.top_k,
             sample,
-            sampling_policy_);
+            sampling_policy_,
+            biased.begin,
+            biased.vocab_size);
         profile.sample_main_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
         timing_start = Clock::now();
         const int32_t high_token = sample_from_logits(
-            biased,
+            biased.logits,
             kRasHighTemperature,
             kRasHighTopP,
             options.top_k,
             sample,
-            sampling_policy_);
+            sampling_policy_,
+            biased.begin,
+            biased.vocab_size);
         profile.sample_high_ms += engine::debug::elapsed_ms(timing_start, Clock::now());
         if (apply_ras && is_semantic_token(config, main_token) &&
             std::find(sample.previous_main.begin(), sample.previous_main.end(), main_token) != sample.previous_main.end()) {
