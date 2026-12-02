@@ -132,6 +132,14 @@ void option_contracts() {
         try { (void)resolve_moe_options({{"moe_disk_experts", "true"}, {prefix + "disk_experts", "false"}}, family, defaults, 6); }
         catch (const std::invalid_argument &) { conflict = true; }
         require(conflict, "shared/family option conflict was silently accepted");
+        require(!baseline.repack_cpu_experts, "CPU expert repacking is on without being asked for");
+        require(resolve_moe_options({{prefix + "repack_cpu_experts", "true"}}, family, defaults, 6).repack_cpu_experts &&
+            resolve_moe_options({{"moe_repack_cpu_experts", "true"}}, family, defaults, 6).repack_cpu_experts,
+            "CPU expert repacking was not read from the shared or family key");
+        bool staged_repack = false;
+        try { (void)resolve_moe_options({{"moe_repack_cpu_experts", "true"}, {"moe_disk_experts", "true"}}, family, defaults, 6); }
+        catch (const std::invalid_argument &) { staged_repack = true; }
+        require(staged_repack, "repacked CPU experts were accepted with staged experts");
     }
     const auto combined = engine::runtime::resolve_moe_policies({{"moe_policy", "placement_cpu_share,cache_frequency_aware"},
         {"moe_policy_params.placement.share", "0.5"}, {"moe_policy_params.eviction.decay_steps", "128"}});

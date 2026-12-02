@@ -64,6 +64,11 @@ moe::EngineConfig resolve_moe_options(
     policy.read_threads = parse_positive_i64_option(options,
         {"moe_disk_expert_read_threads", readers}, policy.read_threads);
     if (policy.read_threads > 64) throw std::invalid_argument("MoE disk expert read threads must be between 1 and 64");
+    const auto repack = alias("moe_repack_cpu_experts", "repack_cpu_experts");
+    if (const auto value = find_option(options, {"moe_repack_cpu_experts", repack}))
+        policy.repack_cpu_experts = parse_bool_option(*value, "moe_repack_cpu_experts");
+    if (policy.repack_cpu_experts && policy.residency == moe::Residency::Staged)
+        throw std::invalid_argument("moe_repack_cpu_experts requires resident experts (disk_experts off)");
     const auto cpu = alias("moe_cpu_expert_layers", "cpu_expert_layers");
     if (const auto value = parse_i64_option(options, {"moe_cpu_expert_layers", cpu})) {
         if (*value < 0 || static_cast<uint64_t>(*value) > moe_layers)

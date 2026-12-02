@@ -271,6 +271,13 @@
         "default": 4
       },
       {
+        "name": "repack_cpu_experts",
+        "type": "bool",
+        "description": "Keep the CPU expert banks in the CPU backend's repacked buffers when it has a kernel for their type (on x86: Q4_K, Q4_0 and IQ4_NL with AVX2, Q2_K with AVX-512; not Q3_K or Q8_0). Faster CPU expert GEMMs that round differently; requires resident experts. Default false.",
+        "required": false,
+        "default": false
+      },
+      {
         "name": "disk_experts",
         "type": "bool",
         "description": "Read routed expert weights from GGUF on demand into a bounded cache instead of keeping full expert banks resident. Trades speed for memory; default false.",

@@ -280,6 +280,7 @@ are rejected without staging, preserving alias equivalence.
 | `fish_drama3.profile_first_audio` | `bool` | `false` | Emit first-audio stage timings to stderr for performance diagnosis. Disabled by default. |
 | `fish_drama3.context_length` | `int` | `2048` | Cache capacity for prompt plus generated frames; includes references and history. Declared range: minimum 1. |
 | `moe_cpu_expert_layers` | `int` | `4` | Number of the 40 expert banks kept and evaluated on CPU; use 4 for a 24 GB profile or 24 for a 16 GB profile. Dense layers and the tower use the selected backend. Declared range: minimum 0, maximum 40. |
+| `moe_repack_cpu_experts` | `bool` | `false` | Keep the CPU expert banks in the CPU backend's repacked buffers when it has a kernel for their type (on x86: Q4_K, Q4_0 and IQ4_NL with AVX2, Q2_K with AVX-512; not Q3_K or Q8_0). Faster CPU expert GEMMs that round differently; requires resident experts. Also accepted as `fish_drama3.repack_cpu_experts`. |
 | `moe_cpu_share` | `float` | `0` | CPU share of eligible staged GPU misses, 0–1; requires `moe_disk_experts=true`. CPU-selected layers take precedence. |
 | `moe_disk_experts` | `bool` | `false` | Read routed expert weights from GGUF on demand into a bounded cache instead of keeping full expert banks resident. Trades speed for memory; default false. |
 | `moe_pin_experts` | `bool` | `false` | Keep full expert banks in pinned host RAM for direct cache-miss uploads. Requires staged mode and pinned host-buffer support. Both canonical and legacy spellings reject true without staging. |

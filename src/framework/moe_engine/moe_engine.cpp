@@ -2,13 +2,37 @@
 #include "engine/framework/moe_engine/moe_prepared_graph.h"
 #include "moe_engine_internal.h"
 #include "engine/framework/core/backend.h"
+#include "engine/framework/debug/trace.h"
 
 #include <algorithm>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <tuple>
 
 namespace engine::moe {
+namespace {
+// Whether the CPU backend runs MUL_MAT_ID on an expert bank of this type in buffer_type, for one row and a prefill's
+// worth. set_tensor on a repacked buffer without a kernel for the type fails, so every bank is probed before it loads.
+bool repacked_bank_supported(ggml_backend_t backend, ggml_backend_buffer_type_t buffer_type, ggml_type type,
+    const std::vector<int64_t> & shape, int64_t selected) {
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> probe(ggml_init({8 * ggml_tensor_overhead(), nullptr, true}), ggml_free);
+    if (!probe) throw std::runtime_error("cannot allocate MoE repack probe metadata");
+    auto * bank = ggml_new_tensor_3d(probe.get(), type, shape.at(2), shape.at(1), shape.at(0));
+    std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> buffer(
+        ggml_backend_buft_alloc_buffer(buffer_type, 0), ggml_backend_buffer_free);
+    if (!buffer) return false;
+    bank->buffer = buffer.get();
+    for (const int64_t rows : {int64_t{1}, int64_t{512}}) {
+        auto * input = ggml_new_tensor_3d(probe.get(), GGML_TYPE_F32, bank->ne[0], 1, rows);
+        auto * ids = ggml_new_tensor_2d(probe.get(), GGML_TYPE_I32, selected, rows);
+        if (!ggml_backend_dev_supports_op(ggml_backend_get_device(backend), ggml_mul_mat_id(probe.get(), bank, input, ids)))
+            return false;
+    }
+    return true;
+}
+} // namespace
+
 class MoeEngine::Impl {
 public:
     struct Layer {
@@ -42,6 +66,8 @@ public:
     // Destruction order: programs, storage/weights, then auxiliary backend.
     std::unique_ptr<core::ExecutionContext> cpu;
     std::unique_ptr<core::BackendWeightStore> cpu_weights;
+    std::vector<std::pair<ggml_backend_buffer_type_t, std::unique_ptr<core::BackendWeightStore>>> cpu_repacked;
+    size_t cpu_banks = 0, repacked_banks = 0;
     std::unique_ptr<detail::ExpertStorage> storage;
     std::vector<Layer> layers;
     std::vector<std::weak_ptr<Program>> programs;
@@ -56,6 +82,8 @@ public:
           policy(prepare_policy(config.policies)), label(std::move(name)), metadata_bytes(bytes) {
         if (config.cache_slots <= 0 || config.read_threads < 1 || config.read_threads > 64)
             throw std::invalid_argument("invalid MoE cache capacity or read threads");
+        if (config.repack_cpu_experts && config.residency == Residency::Staged)
+            throw std::invalid_argument("repacked CPU experts require resident expert storage");
         if (policy.active_placement && config.residency != Residency::Staged)
             throw std::invalid_argument("active MoE placement requires staged expert storage");
         if (config.policies.eviction.name != "default" && config.residency != Residency::Staged)
@@ -84,6 +112,22 @@ public:
             cpu = std::make_unique<core::ExecutionContext>(backend);
         }
         return *cpu;
+    }
+    // The repacked store for a CPU layer's bank, or nullptr when no CPU buffer type has a kernel for it.
+    core::BackendWeightStore * repacked_store(const ExpertTensorBinding & binding, int64_t selected) {
+        auto * backend = require_cpu_context().backend();
+        const auto storage_type = binding.storage == assets::TensorStorageType::Native
+            ? assets::tensor_storage_type_for_dtype(source.require_metadata(binding.name).dtype) : binding.storage;
+        const auto type = assets::ggml_type_for_tensor_storage(storage_type);
+        for (auto * buffer_type : core::cpu_extra_buffer_types(backend)) {
+            if (!repacked_bank_supported(backend, buffer_type, type, binding.shape, selected)) continue;
+            for (auto & entry : cpu_repacked)
+                if (entry.first == buffer_type) return entry.second.get();
+            cpu_repacked.emplace_back(buffer_type, std::make_unique<core::BackendWeightStore>(backend, core::BackendType::Cpu,
+                label + "." + ggml_backend_buft_name(buffer_type), metadata_bytes, buffer_type));
+            return cpu_repacked.back().second.get();
+        }
+        return nullptr;
     }
     void idle() const { if (active) throw std::logic_error("cannot mutate MoE preparation during execution"); }
     Layer & layer(LayerId id) {
@@ -158,13 +202,20 @@ LayerId MoeEngine::register_layer(LayerBindings bindings, LayerMath math) {
         layer.cache_group = s.storage->add_group(names, layer.backend, s.config.cache_slots);
         for (size_t i = 0; i < names.size(); ++i) tensors.push_back(s.storage->tensor(layer.cache_group, i).tensor);
     } else {
-        auto * store = &s.primary;
-        if (cpu && s.cpu) {
-            if (!s.cpu_weights) s.cpu_weights = std::make_unique<core::BackendWeightStore>(s.cpu->backend(), core::BackendType::Cpu, s.label, s.metadata_bytes);
-            store = s.cpu_weights.get();
-        }
-        for (const auto & binding : layer.bindings.experts)
+        for (const auto & binding : layer.bindings.experts) {
+            core::BackendWeightStore * store = nullptr;
+            if (cpu) {
+                ++s.cpu_banks;
+                if (s.config.repack_cpu_experts && (store = s.repacked_store(binding, math.routing.selected))) ++s.repacked_banks;
+            }
+            // The plain CPU store is made for the first bank that goes in it: an empty store cannot allocate its buffer.
+            if (!store && cpu && s.cpu) {
+                if (!s.cpu_weights) s.cpu_weights = std::make_unique<core::BackendWeightStore>(s.cpu->backend(), core::BackendType::Cpu, s.label, s.metadata_bytes);
+                store = s.cpu_weights.get();
+            }
+            if (!store) store = &s.primary;
             tensors.push_back(store->load_tensor(s.source, binding.name, binding.storage, binding.shape).tensor);
+        }
     }
     for (size_t i = 0; i < tensors.size(); ++i) {
         ggml_tensor ** target = nullptr;
@@ -189,6 +240,11 @@ void MoeEngine::finalize_weights() {
     for (auto ordinal : impl_->config.cpu_layers)
         if (ordinal >= impl_->layers.size()) throw std::invalid_argument("MoE CPU layer ordinal was not registered");
     if (impl_->cpu_weights) impl_->cpu_weights->upload();
+    for (auto & entry : impl_->cpu_repacked) entry.second->upload();
+    if (impl_->config.repack_cpu_experts) {
+        debug::timing_log_scalar(impl_->label + ".cpu_expert_banks", static_cast<uint64_t>(impl_->cpu_banks));
+        debug::timing_log_scalar(impl_->label + ".repacked_cpu_expert_banks", static_cast<uint64_t>(impl_->repacked_banks));
+    }
     impl_->finalized = true;
 }
 ExpertStatistics MoeEngine::statistics() const noexcept {

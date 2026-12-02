@@ -55,6 +55,9 @@ struct EngineConfig {
     int64_t read_threads = 1;
     std::vector<size_t> cpu_layers;
     PolicyConfig policies;
+    // Resident expert banks of the CPU layers go in the CPU backend's repacked buffers when it has a MUL_MAT_ID
+    // kernel for their type (probed per bank); the repacked GEMMs round differently from the plain ones.
+    bool repack_cpu_experts = false;
 };
 enum class ProjectionRole { Up, Gate, Down };
 struct ExpertTensorBinding {

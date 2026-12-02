@@ -252,6 +252,7 @@ An explicit zero share is disabled. Active placement policies require staged exp
 | `moe_expert_cache_size` | `--moe-expert-cache-size` | Slots per staged layer; at least top-k (twice top-k for Zonos2/3) and at most the expert count. |
 | `moe_disk_expert_read_threads` | `--moe-disk-expert-read-threads` | Host staging readers, 1–64; parallel reads require OpenMP or Apple dispatch. |
 | `moe_cpu_expert_layers` | `--moe-cpu-expert-layers` | First N routed MoE layers execute on CPU. |
+| `moe_repack_cpu_experts` | — | Keep the CPU layers' resident expert banks in the CPU backend's repacked buffers where it has a MUL_MAT_ID kernel for their type (probed per bank); declared by Drama 3. |
 | `moe_cpu_share` | `--moe-cpu-share` | Compatibility spelling for `placement_cpu_share` with the specified share, 0–1. |
 | `moe_policy` | `--moe-policy` | Independent placement and eviction selection, separated by a comma. |
 
