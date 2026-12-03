@@ -297,11 +297,11 @@ public:
       throw std::runtime_error(
           "VoxCPM2 step projection current_embed size mismatch");
     }
-    ggml_backend_tensor_set(lm_hidden_, lm_hidden.data(), 0,
+    upload_step_input(*weights_, lm_hidden_, lm_hidden.data(), 0,
                             lm_hidden.size() * sizeof(float));
-    ggml_backend_tensor_set(residual_hidden_, residual_hidden.data(), 0,
+    upload_step_input(*weights_, residual_hidden_, residual_hidden.data(), 0,
                             residual_hidden.size() * sizeof(float));
-    ggml_backend_tensor_set(current_embed_, current_embed.data(), 0,
+    upload_step_input(*weights_, current_embed_, current_embed.data(), 0,
                             current_embed.size() * sizeof(float));
     engine::core::set_backend_threads(weights_->backend(), weights_->threads());
     const ggml_status status =
@@ -592,7 +592,7 @@ public:
       throw std::runtime_error(
           "VoxCPM2 local encoder patch feature size mismatch");
     }
-    ggml_backend_tensor_set(input_, patch_features.data(), 0,
+    upload_step_input(*weights_, input_, patch_features.data(), 0,
                             patch_features.size() * sizeof(float));
     engine::core::set_backend_threads(weights_->backend(), weights_->threads());
     const ggml_status status =
@@ -765,12 +765,12 @@ public:
       throw std::runtime_error(
           "VoxCPM2 DiT estimator delta-time embedding size mismatch");
     }
-    ggml_backend_tensor_set(x_, x.data(), 0, x.size() * sizeof(float));
-    ggml_backend_tensor_set(cond_, cond.data(), 0, cond.size() * sizeof(float));
-    ggml_backend_tensor_set(mu_, mu.data(), 0, mu.size() * sizeof(float));
-    ggml_backend_tensor_set(time_embedding_, time_embedding.data(), 0,
+    upload_step_input(*weights_, x_, x.data(), 0, x.size() * sizeof(float));
+    upload_step_input(*weights_, cond_, cond.data(), 0, cond.size() * sizeof(float));
+    upload_step_input(*weights_, mu_, mu.data(), 0, mu.size() * sizeof(float));
+    upload_step_input(*weights_, time_embedding_, time_embedding.data(), 0,
                             time_embedding.size() * sizeof(float));
-    ggml_backend_tensor_set(delta_time_embedding_, delta_time_embedding.data(),
+    upload_step_input(*weights_, delta_time_embedding_, delta_time_embedding.data(),
                             0, delta_time_embedding.size() * sizeof(float));
     engine::core::set_backend_threads(weights_->backend(), weights_->threads());
     const ggml_status status =
