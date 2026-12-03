@@ -2,6 +2,7 @@
 
 #include "engine/framework/core/backend.h"
 #include "engine/framework/core/backend_weight_store.h"
+#include "engine/framework/core/module.h"
 #include "engine/framework/debug/profiler.h"
 #include "engine/framework/modules/transformers/causal_decoder_runtime.h"
 #include "engine/framework/modules/weight_binding.h"
@@ -58,6 +59,12 @@ modules::CausalDecoderRuntimeConfig make_qwen_config(
     out.decoder.stack.runtime.attention.static_mode = modules::DecoderAttentionMode::FlashGroupedViewKV;
     out.decoder.stack.runtime.static_cache.update_mode = modules::DecoderStaticCacheUpdateMode::DirectSetRows;
     out.decoder.stack.runtime.static_cache.set_rows_mode = modules::DecoderStaticCacheSetRowsMode::BackendViewOptimized;
+    // Flash attention reads F16 K/V: with an F32 cache it converts the whole cache view to F16 on every layer and step.
+    // On CUDA and HIP the cache stores those same F16 values instead (the rows are rounded once, when written), so
+    // attention reads identical numbers without the per-step conversion. Other backends keep F32.
+    if (core::uses_ggml_cuda_or_hip_backend(backend_type)) {
+        out.decoder.static_cache_type = GGML_TYPE_F16;
+    }
     out.decoder.logits_size = config.speech_token_size + config.speech_reserved_tokens;
     out.decoder.logits_mode = modules::CausalDecoderLogitsMode::LastStep;
     out.output_mode = modules::CausalDecoderOutputMode::Logits;
