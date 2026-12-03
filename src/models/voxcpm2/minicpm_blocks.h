@@ -4,6 +4,7 @@
 
 #include "engine/framework/core/execution_context.h"
 #include "engine/framework/modules/activation_modules.h"
+#include "engine/framework/modules/attention/grouped_query_attention.h"
 #include "engine/framework/modules/linear_module.h"
 #include "engine/framework/modules/lookup_modules.h"
 #include "engine/framework/modules/norm_modules.h"
@@ -49,34 +50,7 @@ engine::core::TensorValue reshape_heads(engine::core::ModuleBuildContext &ctx,
           {input.shape.dims[0], input.shape.dims[1], heads, dim}));
 }
 
-// [B, KV, T, D] -> [B, KV * repeats, T, D], each KV head repeated in place (the
-// order of torch's repeat_interleave), as GroupedQueryAttention's
-// repeat_kv_heads does: one repeat over a size-1 axis instead of a slice and a
-// concat for every output head (2 x (heads - 1) concats a layer).
-engine::core::TensorValue
-repeat_kv_heads(engine::core::ModuleBuildContext &ctx,
-                const engine::core::TensorValue &input, int64_t repeats) {
-  if (repeats == 1) {
-    return input;
-  }
-  auto contiguous = ensure_contiguous(ctx, input);
-  const int64_t batch = contiguous.shape.dims[0];
-  const int64_t kv_heads = contiguous.shape.dims[1];
-  const int64_t steps = contiguous.shape.dims[2];
-  const int64_t dim = contiguous.shape.dims[3];
-  auto expanded = engine::core::reshape_tensor(
-      ctx, contiguous,
-      engine::core::TensorShape::from_dims({batch, kv_heads, 1, steps * dim}));
-  expanded = engine::modules::RepeatModule(
-                 {engine::core::TensorShape::from_dims(
-                     {batch, kv_heads, repeats, steps * dim})})
-                 .build(ctx, expanded);
-  expanded = ensure_contiguous(ctx, expanded);
-  return engine::core::reshape_tensor(
-      ctx, expanded,
-      engine::core::TensorShape::from_dims(
-          {batch, kv_heads * repeats, steps, dim}));
-}
+using engine::modules::repeat_kv_heads;
 
 engine::core::TensorValue scale_tensor(engine::core::ModuleBuildContext &ctx,
                                        const engine::core::TensorValue &input,
