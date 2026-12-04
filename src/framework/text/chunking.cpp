@@ -2,6 +2,7 @@
 
 #include "engine/framework/io/text.h"
 #include "engine/framework/runtime/options.h"
+#include "engine/framework/text/markup_tags.h"
 #include "engine/framework/text/utf8.h"
 
 #include <algorithm>
@@ -40,6 +41,9 @@ struct TextUnit {
     size_t byte_end = 0;
     bool tag = false;
     bool sentence_break = false;
+    // A paired tag (<whisper>...</whisper>) is one unit; these are the bytes of the words between its tags.
+    size_t inner_start = 0;
+    size_t inner_end = 0;
 };
 
 bool is_ascii_space(std::string_view token) noexcept {
@@ -269,6 +273,8 @@ std::vector<TextUnit> split_tag_aware_units(const std::vector<Utf8Span> & spans)
 
         const size_t unit_start = span_pos;
         bool tag = false;
+        size_t inner_start = 0;
+        size_t inner_end = 0;
         if (is_tag_open(spans[span_pos].text)) {
             const auto open = spans[span_pos].text;
             ++span_pos;
@@ -278,6 +284,37 @@ std::vector<TextUnit> split_tag_aware_units(const std::vector<Utf8Span> & spans)
             if (span_pos < spans.size()) {
                 ++span_pos;
                 tag = true;
+                // An opening tag with its closing tag later in the text: the tags and the words between them
+                // are one unit, so a chunk boundary never falls inside. Special tokens (<|speaker:0|>), closing and
+                // self-closing tags have no pair.
+                const auto tag_text = [&spans](size_t start, size_t end) {
+                    return std::string_view(spans[start].text.data(), spans[end - 1].end - spans[start].start);
+                };
+                const auto opening = tag_text(unit_start, span_pos);
+                const auto name = open == "<" && !is_closing_markup_tag(opening) && !is_self_closing_markup_tag(opening)
+                    ? markup_tag_name(opening)
+                    : std::string();
+                for (size_t close = span_pos; !name.empty() && close < spans.size(); ++close) {
+                    if (!is_tag_open(spans[close].text)) {
+                        continue;
+                    }
+                    size_t close_end = close + 1;
+                    while (close_end < spans.size() && !is_tag_close(spans[close_end].text, spans[close].text)) {
+                        ++close_end;
+                    }
+                    if (close_end == spans.size()) {
+                        break;
+                    }
+                    ++close_end;
+                    const auto closing = tag_text(close, close_end);
+                    if (is_closing_markup_tag(closing) && markup_tag_name(closing) == name) {
+                        inner_start = spans[span_pos - 1].end;
+                        inner_end = spans[close].start;
+                        span_pos = close_end;
+                        break;
+                    }
+                    close = close_end - 1;
+                }
             } else {
                 span_pos = unit_start + 1;
                 while (span_pos < spans.size() &&
@@ -306,6 +343,8 @@ std::vector<TextUnit> split_tag_aware_units(const std::vector<Utf8Span> & spans)
             spans[span_pos - 1].end,
             tag,
             !tag && ends_sentence(spans, unit_start, span_pos),
+            inner_start,
+            inner_end,
         });
     }
     return units;
@@ -330,6 +369,8 @@ int64_t unit_range_codepoints(const std::vector<TextUnit> & units, size_t start,
     return static_cast<int64_t>(units[end - 1].span_end - units[start].span_start);
 }
 
+std::vector<std::string> split_tag_aware_body(const std::string & text, int64_t codepoint_budget);
+
 void append_piece_chunks(
     const std::string & text,
     const std::vector<TextUnit> & units,
@@ -342,6 +383,21 @@ void append_piece_chunks(
         size_t hard_end = unit_start;
         while (hard_end < end && unit_range_codepoints(units, unit_start, hard_end + 1) <= codepoint_budget) {
             ++hard_end;
+        }
+        const auto & unit = units[unit_start];
+        if (hard_end == unit_start && unit.inner_end > unit.inner_start) {
+            // A paired tag longer than the budget: its words are chunked by the same rules within the budget left
+            // after the tags, and each piece is wrapped in the tags again.
+            const auto open = text.substr(unit.byte_start, unit.inner_start - unit.byte_start);
+            const auto close = text.substr(unit.inner_end, unit.byte_end - unit.inner_end);
+            const auto tags = static_cast<int64_t>(utf8_codepoint_count(open + close, "tag-aware paired tag"));
+            const auto inner =
+                engine::io::trim_ascii_whitespace(text.substr(unit.inner_start, unit.inner_end - unit.inner_start));
+            for (const auto & piece : split_tag_aware_body(inner, std::max<int64_t>(1, codepoint_budget - tags))) {
+                chunks.push_back(open + piece + close);
+            }
+            ++unit_start;
+            continue;
         }
         if (hard_end == unit_start) {
             hard_end = unit_start + 1;
